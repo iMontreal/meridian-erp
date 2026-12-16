@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Meridian ERP Web Portal</title>
+  <style>
+    :root { --bg:#f4f6f9; --card:#fff; --ink:#0f172a; --muted:#64748b; --line:#dce2ec; --blue:#2563eb; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:"Segoe UI",system-ui,sans-serif; background:var(--bg); color:var(--ink); font-size:13px; }
+    header { background:#0f172a; color:#fff; padding:12px 20px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+    header h1 { margin:0; font-size:16px; }
+    .container { max-width:1200px; margin:16px auto; padding:0 16px; display:flex; flex-direction:column; gap:14px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:14px; }
+    .kpis { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; }
+    .kpi { background:#f8fafc; border:1px solid var(--line); border-radius:6px; padding:10px; }
+    .kpi span { display:block; font-size:11px; color:var(--muted); }
+    .kpi strong { font-size:18px; }
+    button { cursor:pointer; border:1px solid var(--line); background:#fff; padding:6px 11px; border-radius:6px; font-weight:600; font-size:12px; }
+    button.primary { background:var(--blue); color:#fff; border-color:var(--blue); }
+    table { width:100%; border-collapse:collapse; margin-top:8px; }
+    th, td { border-bottom:1px solid var(--line); padding:7px 6px; text-align:left; }
+    th { font-size:11px; color:var(--muted); background:#f8fafc; }
+    .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+    @media (max-width:960px) { .grid2, .kpis { grid-template-columns:1fr; } }
+  </style>
+</head>
+<body>
+<header>
+  <h1>Meridian ERP API Portal <small id="providerBadge" style="color:#94a3b8;font-weight:400;"></small></h1>
+  <div style="display:flex;gap:8px;align-items:center;">
+    <span id="authInfo" style="color:#cbd5e1;">Oturum kapalı</span>
+    <button class="primary" onclick="quickLogin('admin','MeridianAdmin!2026')">Demo Giriş (Admin)</button>
+    <button onclick="quickLogin('depo','MeridianDepo!2026')">Depo Yetkisiyle Gir</button>
+  </div>
+</header>
+<div class="container">
+  <div class="kpis" id="kpis"></div>
+  <div class="grid2">
+    <section class="card">
+      <strong>Depo Stokları</strong>
+      <table><thead><tr><th>Depo</th><th>SKU</th><th>Mevcut</th><th>Rezerve</th><th>Kullanılabilir</th></tr></thead><tbody id="stocks"></tbody></table>
+    </section>
+    <section class="card">
+      <strong>Satış Siparişleri ve e-Fatura Çıktısı</strong>
+      <table><thead><tr><th>Sipariş</th><th>Müşteri</th><th>Durum</th><th>Brüt</th><th>İşlem</th></tr></thead><tbody id="orders"></tbody></table>
+    </section>
+  </div>
+</div>
+<script>
+let token = '';
+const statusLabels = ['Taslak','Onaylı','Sevk Edildi','Faturalandı','İptal'];
+
+async function api(url, opts={}) {
+  const headers = { ...(opts.headers||{}) };
+  if (token) headers['Authorization'] = 'Bearer ' + token;
+  const res = await fetch(url, { ...opts, headers });
+  if (!res.ok) {
+    const err = await res.json().catch(()=>({error:res.statusText}));
+    throw new Error(`${res.status}: ${err.error || res.statusText}`);
+  }
+  return res.json();
+}
+
+async function quickLogin(username, password) {
+  const res = await fetch('/api/auth/login', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ username, password })
+  });
+  const d = await res.json();
+  token = d.token;
+  document.getElementById('authInfo').textContent = `${d.username} (${d.roles.join(', ')})`;
+  document.getElementById('providerBadge').textContent = `(${d.provider})`;
+  await refresh();
+}
+
+async function refresh() {
+  if (!token) return;
+  const [dash, stocks, orders] = await Promise.all([api('/api/dashboard'), api('/api/stocks'), api('/api/sales-orders')]);
+  document.getElementById('kpis').innerHTML = `
+    <div class="kpi"><span>Stok Değerlemesi</span><strong>${Number(dash.inventoryValuation).toLocaleString('tr-TR')} TL</strong></div>
+    <div class="kpi"><span>Satış Cirosu</span><strong>${Number(dash.totalRevenue).toLocaleString('tr-TR')} TL</strong></div>
+    <div class="kpi"><span>Aktif Sipariş</span><strong>${dash.activeSalesOrderCount}</strong></div>
+    <div class="kpi"><span>Kritik Stok</span><strong>${dash.lowStockCount}</strong></div>`;
+  document.getElementById('stocks').innerHTML = stocks.slice(0,12).map(s => `
+    <tr><td>${s.warehouseCode}</td><td>${s.sku}</td><td>${s.onHand}</td><td>${s.reserved}</td><td><strong>${s.available}</strong></td></tr>`).join('');
+  document.getElementById('orders').innerHTML = orders.map(o => `
+    <tr>
+      <td>${o.orderNo}</td><td>${o.customerName}</td><td>${statusLabels[o.status] ?? o.status}</td>
+      <td>${Number(o.totalGross).toLocaleString('tr-TR')} TL</td>
+      <td>${o.status===3 ? `<button onclick="downloadUbl('${o.orderNo}')">UBL XML</button>` : `<button onclick="advanceOrder('${o.orderNo}',${o.status})">İlerlet</button>`}</td>
+    </tr>`).join('');
+}
+
+async function advanceOrder(no, st) {
+  const ep = st === 0 ? 'confirm' : st === 1 ? 'ship' : 'invoice';
+  try { await api(`/api/sales-orders/${no}/${ep}`, { method:'POST' }); await refresh(); }
+  catch (e) { alert(e.message); }
+}
+
+async function downloadUbl(no) {
+  const res = await fetch(`/api/sales-orders/${no}/efatura.xml`, { headers:{ 'Authorization': 'Bearer ' + token } });
+  const text = await res.text();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type:'application/xml' }));
+  a.download = `${no}-efatura.xml`;
+  a.click();
+}
+
+quickLogin('admin','MeridianAdmin!2026').catch(()=>{});
+</script>
+</body>
+</html>

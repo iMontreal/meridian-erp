@@ -1,11 +1,11 @@
-name: Windows build and test
+name: build-and-test
 
 on:
   push:
   pull_request:
 
 jobs:
-  build:
+  windows-build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,5 +16,30 @@ jobs:
         run: dotnet restore MeridianERP.sln
       - name: Build
         run: dotnet build MeridianERP.sln --configuration Release --no-restore
-      - name: Test
-        run: dotnet test MeridianERP.sln --configuration Release --no-build --verbosity normal
+      - name: Test SQLite and HTTP API
+        run: dotnet test MeridianERP.sln --configuration Release --no-build --filter "Category!=SqlServer" --verbosity normal
+
+  linux-sqlserver-tests:
+    runs-on: ubuntu-latest
+    services:
+      mssql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: Y
+          MSSQL_SA_PASSWORD: MeridianCi!2026
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P MeridianCi!2026 -C -Q 'SELECT 1' || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Run SQL Server integration tests
+        env:
+          MERIDIAN_TEST_SQLSERVER: "Server=127.0.0.1,1433;Database=MeridianErpCi;User Id=sa;Password=MeridianCi!2026;TrustServerCertificate=True;"
+        run: dotnet test tests/MeridianERP.Tests/MeridianERP.Tests.csproj --configuration Release --filter "Category=SqlServer" --verbosity normal

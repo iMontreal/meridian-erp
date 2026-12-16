@@ -1,23 +1,22 @@
 # Meridian ERP
 
-C# (.NET 10) ve SQLite üzerinde geliştirilen sipariş, depo stok yönetimi, üçlü satınalma eşleştirmesi ve çift taraflı muhasebe (Tek Düzen Hesap Planı) modüllü ERP çekirdeği.
+C# (.NET 10) ile geliştirilen çok depolu stok yönetimi, satınalma üçlü eşleştirmesi (P2P), çift taraflı muhasebe (Tek Düzen Hesap Planı), JWT rol bazlı API ve GİB UBL-TR 1.2 e-Fatura XML dışa aktarma modüllü ERP uygulaması.
 
-İlk sürümde tek proje WinForms + JSON dosya kaydı şeklindeydi; sonradan alan kurallarını ayrı çekirdek katmanına, veritabanını ACID SQLite WAL yapısına, dış entegrasyonları ise minimal HTTP API'ye taşıdım.
+Veri erişim katmanı ortak `RelationalErpService` ve `ISqlDialect` üzerinden hem **SQLite** (varsayılan yerel WAL modu) hem **Microsoft SQL Server** (`Microsoft.Data.SqlClient`, `UPDLOCK`/`ROWLOCK` + `RowVersion`) ile çalışır.
 
-## Projeler
+![Meridian ERP Genel Bakış](docs/overview.png)
 
-- `src/MeridianERP.Core`: Ürün, depo, satış/satınalma siparişi, stok hareketi, yevmiye fişi modelleri ve alan doğrulama kuralları.
-- `src/MeridianERP.Infrastructure`: `Microsoft.Data.Sqlite` üzerinde WAL modu, `Serializable` yazma işlemleri, iyimser eşzamanlılık (`RowVersion`) ve `Idempotency-Key` kaydı.
-- `src/MeridianERP.Api`: Minimal API uçları (`/api/warehouses`, `/api/products`, `/api/stocks`, `/api/sales-orders`, `/api/purchase-orders`, `/api/ledger/accounts`, `/api/ledger/journals`).
-- `src/MeridianERP.Desktop`: Çekirdeği doğrudan kullanan Windows Forms masaüstü istemcisi.
-- `tests/MeridianERP.Tests`: xUnit iş kuralı, çok iş parçacıklı stok rezervasyon yarışı ve HTTP idempotency testleri.
+## Modüller ve projeler
 
-## Neler çalışıyor?
+- `src/MeridianERP.Core`: Ürün, depo, satış/satınalma siparişi, stok hareketi, yevmiye kuralları (`ErpInvariants`) ve faturalanmış siparişlerden UBL-TR `1.2` XML / HTML üreten `SalesOrderUblExporter`.
+- `src/MeridianERP.Infrastructure`: SQLite ve SQL Server lehçeleri (`SqliteErpService`, `SqlServerErpService`), `Serializable` transaction izolasyonu, iyimser eşzamanlılık (`RowVersion`) ve `Idempotency-Key` kaydı.
+- `src/MeridianERP.Api`: JWT Bearer + rol tabanlı yetkilendirme (`Admin`, `Sales`, `Warehouse`, `Accountant`), e-Fatura XML/HTML uçları (`/api/sales-orders/{orderNo}/efatura.xml`) ve `/` adresinde yerleşik web portalı.
+- `src/MeridianERP.Desktop`: Tek Düzen mizanı, P2P mal kabul/fatura eşleştirmesi ve **e-Fatura XML** indirme destekli Windows Forms istemcisi.
+- `tests/MeridianERP.Tests`: Hem SQLite hem gerçek SQL Server (LocalDB / container) üzerinde O2C, 3'lü P2P eşleştirmesi, 10 iş parçacıklı stok rezervasyon yarışı, JWT RBAC ve UBL-TR çıktı testleri (`9` xUnit testi).
 
-- Stok rezervasyonu, sevk, fatura ve iptal adımlarında negatif stok veya çifte rezervasyon engeli (`RowVersion` + atomik düşüm).
-- Satınalmada sipariş, mal kabul (150/153 ve 320 ara/GR-IR hesabı) ve fatura üçlü eşleştirmesi; teslim edilenden fazla faturalandırmaya izin vermez.
-- Dengeli yevmiye fişi zorunluluğu (Borç = Alacak) ve ters kayıt (mahsup düzeltme).
-- İsteğe bağlı `Idempotency-Key` başlığıyla tekrar eden API çağrılarında aynı yanıtı döndürme.
+![Satın Alma P2P](docs/purchasing.png)
+
+![Web Portal](docs/web-portal.png)
 
 ## Çalıştırma ve testler
 
@@ -25,16 +24,36 @@ C# (.NET 10) ve SQLite üzerinde geliştirilen sipariş, depo stok yönetimi, ü
 dotnet test MeridianERP.sln -c Release
 ```
 
-HTTP API'yi başlatmak için:
+SQL Server olmadan varsayılan SQLite ile API'yi (`http://localhost:5000`) ve web portalını başlatmak için:
 
 ```powershell
 dotnet run --project src/MeridianERP.Api/MeridianERP.Api.csproj
 ```
 
-Masaüstü istemciyi (Windows) çalıştırmak için `Start-Desktop.bat` dosyasına çift tıklayabilir veya şu komutu kullanabilirsiniz:
+Microsoft SQL Server (örneğin LocalDB) ile çalıştırmak için `MERIDIAN_SQLSERVER` ortam değişkenini tanımlamanız yeterlidir:
+
+```powershell
+$env:MERIDIAN_SQLSERVER = "Server=(localdb)\MSSQLLocalDB;Initial Catalog=MeridianERP;Integrated Security=True;TrustServerCertificate=True;"
+dotnet run --project src/MeridianERP.Api/MeridianERP.Api.csproj
+```
+
+Docker Compose (`meridian-api` + `mssql` 2022) ile tek komutta ayağa kaldırmak için `Dockerfile` ve `docker-compose.yml` hazırdır:
+
+```powershell
+docker compose up --build
+```
+
+Masaüstü istemciyi (Windows) çalıştırmak için [Start-Desktop.bat](Start-Desktop.bat) dosyasını veya şu komutu kullanabilirsiniz:
 
 ```powershell
 dotnet run --project src/MeridianERP.Desktop/MeridianERP.Desktop.csproj
 ```
 
-Veritabanı dosyası varsayılan olarak `%LOCALAPPDATA%\MeridianERP\meridian.db` altında oluşturulur ve ilk açılışta örnek Tek Düzen hesapları ile demo kayıtları yüklenir.
+### API demo hesapları
+
+API geliştirme/test kolaylığı için dört örnek kullanıcı içerir (üretim ortamında `Jwt:SigningKey` değerini güçlü bir anahtarla tanımlayıp demo hesapları kaldırın):
+
+- `admin` / `MeridianAdmin!2026` (`Admin`, `Sales`, `Warehouse`, `Accountant`)
+- `satis` / `MeridianSatis!2026` (`Sales`)
+- `depo` / `MeridianDepo!2026` (`Warehouse`)
+- `muhasebe` / `MeridianMuhasebe!2026` (`Accountant`)

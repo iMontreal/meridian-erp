@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using MeridianERP.Core.Abstractions;
 using MeridianERP.Core.Domain;
+using MeridianERP.Core.Export;
 using MeridianERP.Infrastructure;
 
 namespace MeridianERP.Desktop;
@@ -9,7 +10,7 @@ namespace MeridianERP.Desktop;
 internal static class Program
 {
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
         var tr = CultureInfo.GetCultureInfo("tr-TR");
         CultureInfo.CurrentCulture = tr;
@@ -18,8 +19,21 @@ internal static class Program
         CultureInfo.DefaultThreadCurrentUICulture = tr;
 
         ApplicationConfiguration.Initialize();
-        var erp = new SqliteErpService(SqliteErpService.DefaultDatabasePath);
+
+        string? sqlConn = Environment.GetEnvironmentVariable("MERIDIAN_SQLSERVER");
+        RelationalErpService erp = !string.IsNullOrWhiteSpace(sqlConn)
+            ? new SqlServerErpService(sqlConn)
+            : new SqliteErpService(SqliteErpService.DefaultDatabasePath);
         erp.EnsureSeeded();
+
+        int ssIdx = Array.FindIndex(args, a => string.Equals(a, "--screenshot", StringComparison.OrdinalIgnoreCase));
+        if (ssIdx >= 0 && ssIdx + 1 < args.Length)
+        {
+            using var ssForm = new MainForm(erp);
+            ssForm.CaptureScreenshots(args[ssIdx + 1]);
+            return;
+        }
+
         Application.Run(new MainForm(erp));
     }
 }
@@ -49,6 +63,23 @@ internal sealed class MainForm : Form
 
         BuildShell();
         ShowPage("Overview");
+    }
+
+    internal void CaptureScreenshots(string outputDir)
+    {
+        Directory.CreateDirectory(outputDir);
+        Opacity = 0;
+        ShowInTaskbar = false;
+        Show();
+        foreach (var (page, fileName) in new[] { ("Overview", "overview.png"), ("Purchasing", "purchasing.png"), ("Accounting", "accounting.png") })
+        {
+            ShowPage(page);
+            Application.DoEvents();
+            using var bmp = new Bitmap(Width, Height);
+            DrawToBitmap(bmp, new Rectangle(0, 0, Width, Height));
+            bmp.Save(Path.Combine(outputDir, fileName), System.Drawing.Imaging.ImageFormat.Png);
+        }
+        Close();
     }
 
     private void BuildShell()
@@ -329,6 +360,30 @@ internal sealed class MainForm : Form
         btnCancel.Location = new Point(534, 4);
         btnCancel.Click += (_, _) => RunOrderAction(no => _erp.CancelSalesOrder(no));
         bar.Controls.Add(btnCancel);
+
+        var btnUbl = SmallButton("e-Fatura XML");
+        btnUbl.Size = new Size(125, 36);
+        btnUbl.Location = new Point(638, 4);
+        btnUbl.Click += (_, _) =>
+        {
+            var no = SelectedOrder();
+            if (no is null) { MessageBox.Show(this, "Lütfen bir sipariş seçin.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+            var order = _erp.GetSalesOrders().FirstOrDefault(o => o.OrderNo == no);
+            if (order is null) return;
+            try
+            {
+                var prodMap = _erp.GetProducts().ToDictionary(p => p.Sku, StringComparer.OrdinalIgnoreCase);
+                string xml = SalesOrderUblExporter.GenerateUblXml(order, prodMap);
+                using var sfd = new SaveFileDialog { Filter = "UBL-TR XML|*.xml", FileName = $"{order.OrderNo}-efatura.xml" };
+                if (sfd.ShowDialog(this) == DialogResult.OK)
+                {
+                    File.WriteAllText(sfd.FileName, xml, new UTF8Encoding(false));
+                    MessageBox.Show(this, $"e-Fatura XML kaydedildi:\n{sfd.FileName}", "UBL-TR 1.2", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+            }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message, "İşlem Hatası", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        };
+        bar.Controls.Add(btnUbl);
 
         wrap.Controls.Add(bar);
 
