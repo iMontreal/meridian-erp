@@ -1,4 +1,4 @@
-name: Windows build
+name: Windows build and test
 
 on:
   push:
@@ -12,5 +12,9 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-      - name: Build Meridian ERP
-        run: dotnet build MeridianERP.sln --configuration Release
+      - name: Restore
+        run: dotnet restore MeridianERP.sln
+      - name: Build
+        run: dotnet build MeridianERP.sln --configuration Release --no-restore
+      - name: Test
+        run: dotnet test MeridianERP.sln --configuration Release --no-build --verbosity normal

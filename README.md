@@ -1,34 +1,40 @@
 # Meridian ERP
 
-Stok, sipariş ve tedarikçi takibi için C# ve Windows Forms ile geliştirilmiş Türkçe masaüstü ERP prototipi. HTML veya harici NuGet paketi kullanmaz.
+C# (.NET 10) ve SQLite üzerinde geliştirilen sipariş, depo stok yönetimi, üçlü satınalma eşleştirmesi ve çift taraflı muhasebe (Tek Düzen Hesap Planı) modüllü ERP çekirdeği.
 
-## Modüller
+İlk sürümde tek proje WinForms + JSON dosya kaydı şeklindeydi; sonradan alan kurallarını ayrı çekirdek katmanına, veritabanını ACID SQLite WAL yapısına, dış entegrasyonları ise minimal HTTP API'ye taşıdım.
 
-- **Genel Bakış:** ciro, sipariş ve kritik stok özeti
-- **Stoklar:** ürün kartları, kategori, tedarikçi, fiyat, minimum stok ve açıklama
-- **Siparişler:** sipariş oluşturma, durum güncelleme ve sipariş sırasında otomatik stok düşümü
-- **Stok hareketleri:** ürün giriş/çıkışları, sipariş çıkışları ve iptal iadeleri için hareket defteri
+## Projeler
 
-Veriler `%LOCALAPPDATA%\MeridianERP-TR\veriler.json` dosyasına yazılır. İlk çalıştırmada örnek ürün ve sipariş verileri oluşturulur.
+- `src/MeridianERP.Core`: Ürün, depo, satış/satınalma siparişi, stok hareketi, yevmiye fişi modelleri ve alan doğrulama kuralları.
+- `src/MeridianERP.Infrastructure`: `Microsoft.Data.Sqlite` üzerinde WAL modu, `Serializable` yazma işlemleri, iyimser eşzamanlılık (`RowVersion`) ve `Idempotency-Key` kaydı.
+- `src/MeridianERP.Api`: Minimal API uçları (`/api/warehouses`, `/api/products`, `/api/stocks`, `/api/sales-orders`, `/api/purchase-orders`, `/api/ledger/accounts`, `/api/ledger/journals`).
+- `src/MeridianERP.Desktop`: Çekirdeği doğrudan kullanan Windows Forms masaüstü istemcisi.
+- `tests/MeridianERP.Tests`: xUnit iş kuralı, çok iş parçacıklı stok rezervasyon yarışı ve HTTP idempotency testleri.
 
-## Proje yapısı
+## Neler çalışıyor?
 
-- `Program.cs` — uygulama başlangıcı ve ana Windows Forms arayüzü
-- `Models.cs` — ürün, sipariş ve stok hareketi veri modelleri
-- `DataStore.cs` — örnek veriler ve atomik yerel JSON kayıt işlemleri
+- Stok rezervasyonu, sevk, fatura ve iptal adımlarında negatif stok veya çifte rezervasyon engeli (`RowVersion` + atomik düşüm).
+- Satınalmada sipariş, mal kabul (150/153 ve 320 ara/GR-IR hesabı) ve fatura üçlü eşleştirmesi; teslim edilenden fazla faturalandırmaya izin vermez.
+- Dengeli yevmiye fişi zorunluluğu (Borç = Alacak) ve ters kayıt (mahsup düzeltme).
+- İsteğe bağlı `Idempotency-Key` başlığıyla tekrar eden API çağrılarında aynı yanıtı döndürme.
 
-## Çalıştırma
-
-Visual Studio ile `MeridianERP.sln` dosyasını açın veya .NET 10 SDK ile çalıştırın:
-
-```powershell
-dotnet run --project MeridianERP.csproj
-```
-
-Tek dosyalı, kendi .NET çalışma zamanını içeren Windows x64 uygulaması `publish/MeridianERP.exe` konumundadır.
-
-## Yayınlama
+## Çalıştırma ve testler
 
 ```powershell
-dotnet publish MeridianERP.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
+dotnet test MeridianERP.sln -c Release
 ```
+
+HTTP API'yi başlatmak için:
+
+```powershell
+dotnet run --project src/MeridianERP.Api/MeridianERP.Api.csproj
+```
+
+Masaüstü istemciyi (Windows) çalıştırmak için:
+
+```powershell
+dotnet run --project src/MeridianERP.Desktop/MeridianERP.Desktop.csproj
+```
+
+Veritabanı dosyası varsayılan olarak `%LOCALAPPDATA%\MeridianERP\meridian.db` altında oluşturulur ve ilk açılışta örnek Tek Düzen hesapları ile demo kayıtları yüklenir.

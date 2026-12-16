@@ -2,3 +2,7 @@ bin/
 obj/
 publish/
 *.csproj.user
+*.db
+*.db-wal
+*.db-shm
+.vs/
