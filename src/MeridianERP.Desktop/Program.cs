@@ -216,7 +216,7 @@ internal sealed class MainForm : Form
         oGrid.Size = new Size(560, 260);
         foreach (var o in _erp.GetSalesOrders().Take(6))
         {
-            oGrid.Rows.Add(o.OrderNo, o.CustomerName, o.WarehouseCode, o.Status.ToString(), o.TotalGross.ToString("C"));
+            oGrid.Rows.Add(o.OrderNo, o.CustomerName, o.WarehouseCode, TurkishLabels.SalesStatus(o.Status), o.TotalGross.ToString("C"));
         }
         two.Controls.Add(ordersCard);
 
@@ -339,7 +339,7 @@ internal sealed class MainForm : Form
         foreach (var o in _erp.GetSalesOrders())
         {
             var summary = string.Join(", ", o.Lines.Select(l => $"{l.Sku} x{l.Quantity}"));
-            int idx = grid.Rows.Add(o.OrderNo, o.CustomerName, o.WarehouseCode, o.Status.ToString(), summary, o.TotalNet.ToString("C"), o.TotalVat.ToString("C"), o.TotalGross.ToString("C"));
+            int idx = grid.Rows.Add(o.OrderNo, o.CustomerName, o.WarehouseCode, TurkishLabels.SalesStatus(o.Status), summary, o.TotalNet.ToString("C"), o.TotalVat.ToString("C"), o.TotalGross.ToString("C"));
             grid.Rows[idx].Tag = o.OrderNo;
         }
         wrap.Controls.Add(card);
@@ -364,9 +364,9 @@ internal sealed class MainForm : Form
         btnApprove.Click += (_, _) =>
         {
             var no = SelectedPo();
-            if (no is null) return;
+            if (no is null) { MessageBox.Show(this, "Lütfen listeden bir satınalma emri seçin.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
             try { _erp.ApprovePurchaseOrder(no); ShowPage("Purchasing"); }
-            catch (Exception ex) { MessageBox.Show(this, ex.Message); }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message, "İşlem Hatası", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         };
         bar.Controls.Add(btnApprove);
 
@@ -376,51 +376,61 @@ internal sealed class MainForm : Form
         btnReceive.Click += (_, _) =>
         {
             var no = SelectedPo();
-            if (no is null) return;
+            if (no is null) { MessageBox.Show(this, "Lütfen listeden bir satınalma emri seçin.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
             var po = _erp.GetPurchaseOrders().FirstOrDefault(p => p.PoNo == no);
             if (po is null) return;
+            var lines = po.Lines.Where(l => l.OrderedQty > l.ReceivedQty)
+                .Select(l => new GoodsReceiptLine(l.Sku, l.OrderedQty - l.ReceivedQty))
+                .ToList();
+            if (lines.Count == 0)
+            {
+                MessageBox.Show(this, $"{no} numaralı satınalma emrinin tüm kalemleri zaten teslim alınmış.", "Bilgi", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
             try
             {
-                var lines = po.Lines.Where(l => l.OrderedQty > l.ReceivedQty)
-                    .Select(l => new GoodsReceiptLine(l.Sku, l.OrderedQty - l.ReceivedQty))
-                    .ToList();
                 _erp.ReceivePurchaseOrder(no, lines);
                 ShowPage("Purchasing");
             }
-            catch (Exception ex) { MessageBox.Show(this, ex.Message); }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message, "İşlem Hatası", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         };
         bar.Controls.Add(btnReceive);
 
-        var btnInv = SmallButton("Fatura Eşleştir (3-Way)");
+        var btnInv = SmallButton("Fatura Eşleştir (Üçlü)");
         btnInv.Size = new Size(170, 36);
         btnInv.Location = new Point(402, 4);
         btnInv.Click += (_, _) =>
         {
             var no = SelectedPo();
-            if (no is null) return;
+            if (no is null) { MessageBox.Show(this, "Lütfen listeden bir satınalma emri seçin.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
             var po = _erp.GetPurchaseOrders().FirstOrDefault(p => p.PoNo == no);
             if (po is null) return;
+            var lines = po.Lines.Where(l => l.ReceivedQty > l.InvoicedQty)
+                .Select(l => new VendorInvoiceLine(l.Sku, l.ReceivedQty - l.InvoicedQty, l.UnitCost, l.VatRate))
+                .ToList();
+            if (lines.Count == 0)
+            {
+                MessageBox.Show(this, $"{no} numaralı satınalma emri için faturalanacak açık mal kabul kalemi bulunmuyor.", "Bilgi", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
             try
             {
-                var lines = po.Lines.Where(l => l.ReceivedQty > l.InvoicedQty)
-                    .Select(l => new VendorInvoiceLine(l.Sku, l.ReceivedQty - l.InvoicedQty, l.UnitCost, l.VatRate))
-                    .ToList();
                 _erp.PostVendorInvoice(no, "FAT-" + Random.Shared.Next(1000, 9999), lines);
                 ShowPage("Purchasing");
             }
-            catch (Exception ex) { MessageBox.Show(this, ex.Message); }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message, "İşlem Hatası", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         };
         bar.Controls.Add(btnInv);
         wrap.Controls.Add(bar);
 
         var card = Card(984, 460);
-        grid = MakeGrid(card, ["PO NO", "TEDARİKÇİ", "DEPO", "DURUM", "KALEMLER"], [90, 210, 85, 135, 420]);
+        grid = MakeGrid(card, ["EMİR NO", "TEDARİKÇİ", "DEPO", "DURUM", "KALEMLER"], [90, 210, 85, 145, 410]);
         grid.Location = new Point(12, 14);
         grid.Size = new Size(956, 430);
         foreach (var po in _erp.GetPurchaseOrders())
         {
             var summary = string.Join(", ", po.Lines.Select(l => $"{l.Sku} (Sip:{l.OrderedQty} Kab:{l.ReceivedQty} Fat:{l.InvoicedQty})"));
-            int idx = grid.Rows.Add(po.PoNo, po.SupplierName, po.WarehouseCode, po.Status.ToString(), summary);
+            int idx = grid.Rows.Add(po.PoNo, po.SupplierName, po.WarehouseCode, TurkishLabels.PurchaseStatus(po.Status), summary);
             grid.Rows[idx].Tag = po.PoNo;
         }
         wrap.Controls.Add(card);
@@ -442,7 +452,7 @@ internal sealed class MainForm : Form
         grid.Size = new Size(956, 435);
         foreach (var m in _erp.GetStockMovements(limit: 300))
         {
-            grid.Rows.Add(m.CreatedAtUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm"), m.WarehouseCode, m.Sku, m.Type.ToString(), m.QuantityDelta, m.ReservedDelta, m.ReferenceNo, m.Note);
+            grid.Rows.Add(m.CreatedAtUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm"), m.WarehouseCode, m.Sku, TurkishLabels.Movement(m.Type), m.QuantityDelta, m.ReservedDelta, m.ReferenceNo, m.Note);
         }
         wrap.Controls.Add(card);
     }
@@ -465,7 +475,7 @@ internal sealed class MainForm : Form
         foreach (var j in _erp.GetJournalEntries(100))
         {
             var lineText = string.Join(" | ", j.Lines.Select(l => l.Debit > 0 ? $"{l.AccountCode} B:{l.Debit:N2}" : $"{l.AccountCode} A:{l.Credit:N2}"));
-            jGrid.Rows.Add(j.EntryNo, j.EntryDateUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm"), j.SourceType, j.SourceNo, j.Description, lineText);
+            jGrid.Rows.Add(j.EntryNo, j.EntryDateUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm"), TurkishLabels.JournalSource(j.SourceType), j.SourceNo, j.Description, lineText);
         }
         wrap.Controls.Add(jCard);
 
@@ -476,7 +486,7 @@ internal sealed class MainForm : Form
         mGrid.Size = new Size(956, 175);
         foreach (var r in tb)
         {
-            mGrid.Rows.Add(r.AccountCode, r.AccountName, r.Type.ToString(), r.TotalDebit.ToString("N2"), r.TotalCredit.ToString("N2"), r.NetBalance.ToString("N2"));
+            mGrid.Rows.Add(r.AccountCode, r.AccountName, TurkishLabels.Account(r.Type), r.TotalDebit.ToString("N2"), r.TotalCredit.ToString("N2"), r.NetBalance.ToString("N2"));
         }
         wrap.Controls.Add(mCard);
     }
@@ -503,7 +513,7 @@ internal sealed class MainForm : Form
         ok.Click += (_, _) =>
         {
             try { _erp.TransferStock(from.Text, to.Text, sku.Text, (int)qty.Value, "TRF-" + Random.Shared.Next(100, 999)); d.Close(); ShowPage("Inventory"); }
-            catch (Exception ex) { MessageBox.Show(d, ex.Message); }
+            catch (Exception ex) { MessageBox.Show(d, ex.Message, "İşlem Hatası", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         };
         d.Controls.Add(ok);
         d.ShowDialog(this);
@@ -535,7 +545,7 @@ internal sealed class MainForm : Form
                 d.Close();
                 ShowPage("Inventory");
             }
-            catch (Exception ex) { MessageBox.Show(d, ex.Message); }
+            catch (Exception ex) { MessageBox.Show(d, ex.Message, "İşlem Hatası", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         };
         d.Controls.Add(ok);
         d.ShowDialog(this);
@@ -563,7 +573,7 @@ internal sealed class MainForm : Form
         ok.Click += (_, _) =>
         {
             try { _erp.CreateSalesOrder(cust.Text, wh.Text, [(sku.Text, (int)qty.Value)]); d.Close(); ShowPage("SalesOrders"); }
-            catch (Exception ex) { MessageBox.Show(d, ex.Message); }
+            catch (Exception ex) { MessageBox.Show(d, ex.Message, "İşlem Hatası", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         };
         d.Controls.Add(ok);
         d.ShowDialog(this);
@@ -586,13 +596,13 @@ internal sealed class MainForm : Form
             new Label { Text = "SKU", Location = new Point(20, 122), AutoSize = true }, sku,
             new Label { Text = "Sipariş Adedi", Location = new Point(20, 173), AutoSize = true }, qty
         ]);
-        var ok = PrimaryButton("PO Oluştur");
+        var ok = PrimaryButton("Emir Oluştur");
         ok.Location = new Point(195, 224);
         ok.Click += (_, _) =>
         {
             var prod = products.First(p => p.Sku == sku.Text);
             try { _erp.CreatePurchaseOrder(sup.Text, wh.Text, [(prod.Sku, (int)qty.Value, prod.CostPrice, prod.VatRate)]); d.Close(); ShowPage("Purchasing"); }
-            catch (Exception ex) { MessageBox.Show(d, ex.Message); }
+            catch (Exception ex) { MessageBox.Show(d, ex.Message, "İşlem Hatası", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         };
         d.Controls.Add(ok);
         d.ShowDialog(this);
@@ -606,7 +616,7 @@ internal sealed class MainForm : Form
         sb.AppendLine("Tarih,Depo,SKU,Tip,StokDelta,RezerveDelta,Belge,Not");
         foreach (var m in _erp.GetStockMovements(limit: 1000))
         {
-            sb.AppendLine($"{m.CreatedAtUtc:O},{m.WarehouseCode},{m.Sku},{m.Type},{m.QuantityDelta},{m.ReservedDelta},{m.ReferenceNo},\"{m.Note.Replace("\"", "\"\"")}\"");
+            sb.AppendLine($"{m.CreatedAtUtc:O},{m.WarehouseCode},{m.Sku},{TurkishLabels.Movement(m.Type)},{m.QuantityDelta},{m.ReservedDelta},{m.ReferenceNo},\"{m.Note.Replace("\"", "\"\"")}\"");
         }
         File.WriteAllText(sfd.FileName, sb.ToString(), Encoding.UTF8);
     }

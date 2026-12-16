@@ -22,7 +22,7 @@ public sealed class SqliteErpService : IErpService
     {
         if (string.IsNullOrWhiteSpace(databasePath))
         {
-            throw new ArgumentException("Database path cannot be empty.", nameof(databasePath));
+            throw new ArgumentException("Veritabanı yolu boş olamaz.", nameof(databasePath));
         }
 
         var fullPath = Path.GetFullPath(databasePath);
@@ -116,7 +116,7 @@ public sealed class SqliteErpService : IErpService
     {
         if (string.IsNullOrWhiteSpace(warehouse.Code) || string.IsNullOrWhiteSpace(warehouse.Name))
         {
-            throw new ValidationException("Warehouse Code and Name are required.");
+            throw new ValidationException("Depo kodu ve depo adı zorunludur.");
         }
 
         return ExecuteWrite("upsert-warehouse", null, (conn, tx) =>
@@ -144,11 +144,11 @@ public sealed class SqliteErpService : IErpService
     {
         if (string.IsNullOrWhiteSpace(product.Sku) || string.IsNullOrWhiteSpace(product.Name))
         {
-            throw new ValidationException("SKU and Product Name are required.");
+            throw new ValidationException("Stok kodu (SKU) ve ürün adı zorunludur.");
         }
         if (product.UnitPrice < 0m || product.CostPrice < 0m || product.VatRate < 0m || product.VatRate > 1m || product.ReorderAt < 0)
         {
-            throw new ValidationException("Product prices, VAT rate [0..1], and reorder threshold must be valid non-negative values.");
+            throw new ValidationException("Ürün fiyatları, KDV oranı [0..1] ve kritik stok eşiği geçerli pozitif/sıfır değerler olmalıdır.");
         }
 
         return ExecuteWrite("upsert-product", null, (conn, tx) =>
@@ -216,7 +216,7 @@ public sealed class SqliteErpService : IErpService
     {
         if (delta == 0)
         {
-            throw new ValidationException("Stock adjustment delta cannot be zero.");
+            throw new ValidationException("Stok düzeltme miktarı sıfır olamaz.");
         }
 
         var w = NormalizeKey(warehouseCode, "WarehouseCode");
@@ -229,7 +229,7 @@ public sealed class SqliteErpService : IErpService
             var bal = GetOrCreateStockBalanceLocked(conn, tx, w, s);
             if (delta < 0 && bal.Available < -delta)
             {
-                throw new InsufficientStockException($"Cannot deduct {-delta} from {w}/{s}; available={bal.Available}.");
+                throw new InsufficientStockException($"{w}/{s} deposundan {-delta} adet düşülemez; kullanılabilir stok={bal.Available}.");
             }
 
             var updated = UpdateStockBalanceOptimisticLocked(conn, tx, bal, delta, 0);
@@ -270,7 +270,7 @@ public sealed class SqliteErpService : IErpService
     {
         if (quantity <= 0)
         {
-            throw new ValidationException("Transfer quantity must be positive.");
+            throw new ValidationException("Transfer miktarı 0'dan büyük olmalıdır.");
         }
 
         var from = NormalizeKey(fromWarehouse, "FromWarehouse");
@@ -278,7 +278,7 @@ public sealed class SqliteErpService : IErpService
         var s = NormalizeKey(sku, "Sku");
         if (from == to)
         {
-            throw new ValidationException("Source and destination warehouses must differ.");
+            throw new ValidationException("Kaynak depo ile hedef depo farklı olmalıdır.");
         }
 
         return ExecuteWrite("transfer-stock", idempotencyKey, (conn, tx) =>
@@ -290,7 +290,7 @@ public sealed class SqliteErpService : IErpService
             var srcBal = GetOrCreateStockBalanceLocked(conn, tx, from, s);
             if (srcBal.Available < quantity)
             {
-                throw new InsufficientStockException($"Insufficient available stock in {from}/{s}: available={srcBal.Available}, requested={quantity}.");
+                throw new InsufficientStockException($"{from}/{s} için kullanılabilir stok yetersiz: mevcut={srcBal.Available}, istenen={quantity}.");
             }
 
             var dstBal = GetOrCreateStockBalanceLocked(conn, tx, to, s);
@@ -337,7 +337,7 @@ public sealed class SqliteErpService : IErpService
     {
         if (string.IsNullOrWhiteSpace(customerName) || items.Count == 0)
         {
-            throw new ValidationException("CustomerName and at least one line item are required.");
+            throw new ValidationException("Müşteri adı ve en az bir sipariş kalemi zorunludur.");
         }
 
         var w = NormalizeKey(warehouseCode, "WarehouseCode");
@@ -355,7 +355,7 @@ public sealed class SqliteErpService : IErpService
             {
                 if (qty <= 0)
                 {
-                    throw new ValidationException($"Quantity for {sku} must be positive.");
+                    throw new ValidationException($"{sku} için sipariş miktarı 0'dan büyük olmalıdır.");
                 }
                 var prod = GetProductLocked(conn, tx, sku);
                 lines.Add(new SalesOrderLine(sku, qty, prod.UnitPrice, prod.VatRate));
@@ -407,7 +407,7 @@ public sealed class SqliteErpService : IErpService
                 if (bal.Available < line.Quantity)
                 {
                     throw new InsufficientStockException(
-                        $"Insufficient available stock for {line.Sku} in {so.WarehouseCode}: available={bal.Available}, required={line.Quantity}.");
+                        $"{so.WarehouseCode} deposunda {line.Sku} için kullanılabilir stok yetersiz: mevcut={bal.Available}, gereken={line.Quantity}.");
                 }
                 UpdateStockBalanceOptimisticLocked(conn, tx, bal, 0, +line.Quantity);
                 AppendMovementLocked(conn, tx, so.WarehouseCode, line.Sku, MovementType.SalesReservation, 0, +line.Quantity, so.OrderNo, $"Rezervasyon ({so.CustomerName})");
@@ -432,7 +432,7 @@ public sealed class SqliteErpService : IErpService
                 var bal = GetOrCreateStockBalanceLocked(conn, tx, so.WarehouseCode, line.Sku);
                 if (bal.OnHand < line.Quantity || bal.Reserved < line.Quantity)
                 {
-                    throw new InsufficientStockException($"Reservation inconsistency on {so.OrderNo}/{line.Sku}.");
+                    throw new InsufficientStockException($"{so.OrderNo}/{line.Sku} için rezervasyon tutarsızlığı oluştu.");
                 }
                 UpdateStockBalanceOptimisticLocked(conn, tx, bal, -line.Quantity, -line.Quantity);
                 AppendMovementLocked(conn, tx, so.WarehouseCode, line.Sku, MovementType.SalesShipment, -line.Quantity, -line.Quantity, so.OrderNo, $"Sevkiyat ({so.CustomerName})");
@@ -537,7 +537,7 @@ public sealed class SqliteErpService : IErpService
     {
         if (string.IsNullOrWhiteSpace(supplierName) || items.Count == 0)
         {
-            throw new ValidationException("SupplierName and at least one PO line are required.");
+            throw new ValidationException("Tedarikçi adı ve en az bir satınalma kalemi zorunludur.");
         }
         var w = NormalizeKey(warehouseCode, "WarehouseCode");
 
@@ -551,7 +551,7 @@ public sealed class SqliteErpService : IErpService
                 _ = GetProductLocked(conn, tx, sku);
                 if (item.Quantity <= 0 || item.UnitCost < 0m || item.VatRate < 0m || item.VatRate > 1m)
                 {
-                    throw new ValidationException($"Invalid PO line for {sku}.");
+                    throw new ValidationException($"{sku} için satınalma satırı geçersiz (miktar > 0, fiyat >= 0, KDV [0..1]).");
                 }
                 lines.Add(new PurchaseOrderLine(sku, item.Quantity, 0, 0, item.UnitCost, item.VatRate));
             }
@@ -596,7 +596,7 @@ public sealed class SqliteErpService : IErpService
             var po = GetPurchaseOrderLocked(conn, tx, no);
             if (po.Status != PurchaseOrderStatus.Draft)
             {
-                throw new InvalidStateTransitionException($"PO {no} must be Draft to approve (current={po.Status}).");
+                throw new InvalidStateTransitionException($"{no} numaralı satınalma emrinin onaylanabilmesi için 'Taslak' durumunda olması gerekir (mevcut durum: {TurkishLabels.PurchaseStatus(po.Status)}).");
             }
             return UpdatePurchaseOrderStatusOptimisticLocked(conn, tx, po, PurchaseOrderStatus.Approved);
         });
@@ -606,7 +606,7 @@ public sealed class SqliteErpService : IErpService
     {
         if (lines.Count == 0)
         {
-            throw new ValidationException("Goods receipt requires at least one line.");
+            throw new ValidationException("Mal kabul işlemi için en az bir kalem girilmelidir.");
         }
         var no = NormalizeKey(poNo, "PoNo");
 
@@ -615,7 +615,7 @@ public sealed class SqliteErpService : IErpService
             var po = GetPurchaseOrderLocked(conn, tx, no);
             if (po.Status is not (PurchaseOrderStatus.Approved or PurchaseOrderStatus.PartiallyReceived))
             {
-                throw new InvalidStateTransitionException($"PO {no} cannot receive goods in status {po.Status}.");
+                throw new InvalidStateTransitionException($"{no} numaralı satınalma emri '{TurkishLabels.PurchaseStatus(po.Status)}' durumundayken mal kabul yapılamaz.");
             }
 
             var poLineMap = po.Lines.ToDictionary(l => l.Sku, StringComparer.OrdinalIgnoreCase);
@@ -627,16 +627,16 @@ public sealed class SqliteErpService : IErpService
                 var sku = NormalizeKey(rawLine.Sku, "Sku");
                 if (rawLine.Quantity <= 0)
                 {
-                    throw new ValidationException($"Receipt quantity for {sku} must be positive.");
+                    throw new ValidationException($"{sku} için mal kabul miktarı 0'dan büyük olmalıdır.");
                 }
                 if (!poLineMap.TryGetValue(sku, out var poLine))
                 {
-                    throw new ValidationException($"SKU {sku} not found on PO {no}.");
+                    throw new ValidationException($"{sku} stok kodu {no} numaralı satınalma emrinde bulunamadı.");
                 }
                 int remaining = poLine.OrderedQty - poLine.ReceivedQty;
                 if (rawLine.Quantity > remaining)
                 {
-                    throw new ValidationException($"Cannot receive {rawLine.Quantity} for {sku}; remaining open qty is {remaining}.");
+                    throw new ValidationException($"{sku} için {rawLine.Quantity} adet mal kabul edilemez; kalan açık miktar {remaining}.");
                 }
 
                 var bal = GetOrCreateStockBalanceLocked(conn, tx, po.WarehouseCode, sku);
@@ -867,7 +867,7 @@ public sealed class SqliteErpService : IErpService
             using var r = chk.ExecuteReader();
             if (!r.Read())
             {
-                throw new EntityNotFoundException($"Journal entry '{targetNo}' not found.");
+                throw new EntityNotFoundException($"'{targetNo}' numaralı yevmiye fişi bulunamadı.");
             }
             var origDesc = r.GetString(1);
             r.Close();
@@ -1138,7 +1138,7 @@ public sealed class SqliteErpService : IErpService
                     r.Close();
                     if (!string.Equals(prevOp, operation, StringComparison.Ordinal))
                     {
-                        throw new ValidationException($"Idempotency key '{idempotencyKey}' already used for '{prevOp}'.");
+                        throw new ValidationException($"'{idempotencyKey}' tekrar önleme anahtarı daha önce '{prevOp}' işlemi için kullanılmış.");
                     }
                     tx.Commit();
                     return JsonSerializer.Deserialize<T>(raw, JsonOpts)!;
@@ -1259,7 +1259,7 @@ public sealed class SqliteErpService : IErpService
         cmd.Parameters.AddWithValue("@c", warehouseCode);
         if (Convert.ToInt32(cmd.ExecuteScalar()) == 0)
         {
-            throw new EntityNotFoundException($"Active warehouse '{warehouseCode}' not found.");
+            throw new EntityNotFoundException($"'{warehouseCode}' kodlu aktif depo bulunamadı.");
         }
     }
 
@@ -1272,7 +1272,7 @@ public sealed class SqliteErpService : IErpService
         using var r = cmd.ExecuteReader();
         if (!r.Read())
         {
-            throw new EntityNotFoundException($"Product SKU '{sku}' not found.");
+            throw new EntityNotFoundException($"'{sku}' stok kodlu ürün bulunamadı.");
         }
         return ReadProduct(r);
     }
@@ -1314,7 +1314,7 @@ public sealed class SqliteErpService : IErpService
         int nextReserved = current.Reserved + reservedDelta;
         if (nextOnHand < 0 || nextReserved < 0 || nextReserved > nextOnHand)
         {
-            throw new InsufficientStockException($"Invalid stock balance state on {current.WarehouseCode}/{current.Sku}.");
+            throw new InsufficientStockException($"{current.WarehouseCode}/{current.Sku} için geçersiz stok bakiye durumu.");
         }
 
         using var cmd = conn.CreateCommand();
@@ -1332,7 +1332,7 @@ public sealed class SqliteErpService : IErpService
 
         if (cmd.ExecuteNonQuery() != 1)
         {
-            throw new ConcurrencyConflictException($"Stock balance conflict on {current.WarehouseCode}/{current.Sku}.");
+            throw new ConcurrencyConflictException($"{current.WarehouseCode}/{current.Sku} stok bakiyesinde eşzamanlı değişiklik çakışması oluştu; lütfen tekrar deneyin.");
         }
 
         return current with { OnHand = nextOnHand, Reserved = nextReserved, RowVersion = current.RowVersion + 1 };
@@ -1375,7 +1375,7 @@ public sealed class SqliteErpService : IErpService
         using var r = cmd.ExecuteReader();
         if (!r.Read())
         {
-            throw new EntityNotFoundException($"Sales order '{orderNo}' not found.");
+            throw new EntityNotFoundException($"'{orderNo}' numaralı satış siparişi bulunamadı.");
         }
         var dt = DateTime.Parse(r.GetString(4), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
         var cust = r.GetString(1);
@@ -1401,7 +1401,7 @@ public sealed class SqliteErpService : IErpService
         cmd.Parameters.AddWithValue("@rv", current.RowVersion);
         if (cmd.ExecuteNonQuery() != 1)
         {
-            throw new ConcurrencyConflictException($"Concurrent modification on sales order '{current.OrderNo}'.");
+            throw new ConcurrencyConflictException($"'{current.OrderNo}' satış siparişinde eşzamanlı değişiklik çakışması oluştu; lütfen tekrar deneyin.");
         }
         return current with { Status = nextStatus, RowVersion = current.RowVersion + 1 };
     }
@@ -1415,7 +1415,7 @@ public sealed class SqliteErpService : IErpService
         using var r = cmd.ExecuteReader();
         if (!r.Read())
         {
-            throw new EntityNotFoundException($"Purchase order '{poNo}' not found.");
+            throw new EntityNotFoundException($"'{poNo}' numaralı satınalma emri bulunamadı.");
         }
         var sup = r.GetString(1);
         var wh = r.GetString(2);
@@ -1440,7 +1440,7 @@ public sealed class SqliteErpService : IErpService
         cmd.Parameters.AddWithValue("@rv", current.RowVersion);
         if (cmd.ExecuteNonQuery() != 1)
         {
-            throw new ConcurrencyConflictException($"Concurrent modification on PO '{current.PoNo}'.");
+            throw new ConcurrencyConflictException($"'{current.PoNo}' satınalma emrinde eşzamanlı değişiklik çakışması oluştu; lütfen tekrar deneyin.");
         }
         return current with { Status = nextStatus, RowVersion = current.RowVersion + 1 };
     }
@@ -1465,7 +1465,7 @@ public sealed class SqliteErpService : IErpService
             acmd.Parameters.AddWithValue("@c", line.AccountCode);
             if (Convert.ToInt32(acmd.ExecuteScalar()) == 0)
             {
-                throw new EntityNotFoundException($"Ledger account '{line.AccountCode}' not found.");
+                throw new EntityNotFoundException($"'{line.AccountCode}' kodlu muhasebe hesabı bulunamadı.");
             }
         }
 
@@ -1581,7 +1581,7 @@ public sealed class SqliteErpService : IErpService
     {
         if (string.IsNullOrWhiteSpace(value))
         {
-            throw new ValidationException($"{field} is required.");
+            throw new ValidationException($"{TurkishLabels.FieldName(field)} zorunludur.");
         }
         return value.Trim().ToUpperInvariant();
     }

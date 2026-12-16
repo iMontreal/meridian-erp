@@ -11,7 +11,7 @@ public static class ErpInvariants
     {
         if (lines is null || lines.Count < 2)
         {
-            throw new UnbalancedJournalException("A journal entry must contain at least 2 lines.");
+            throw new UnbalancedJournalException("Bir yevmiye fişi en az 2 satırdan oluşmalıdır.");
         }
 
         decimal totalDebit = 0m;
@@ -20,19 +20,19 @@ public static class ErpInvariants
         {
             if (string.IsNullOrWhiteSpace(line.AccountCode))
             {
-                throw new ValidationException("AccountCode is required on every journal line.");
+                throw new ValidationException("Her yevmiye satırında hesap kodu zorunludur.");
             }
             if (line.Debit < 0m || line.Credit < 0m)
             {
-                throw new UnbalancedJournalException("Journal amounts cannot be negative.");
+                throw new UnbalancedJournalException("Yevmiye tutarları negatif olamaz.");
             }
             if (line.Debit == 0m && line.Credit == 0m)
             {
-                throw new UnbalancedJournalException("Journal line cannot have both Debit and Credit as zero.");
+                throw new UnbalancedJournalException("Yevmiye satırında Borç ve Alacak aynı anda sıfır olamaz.");
             }
             if (line.Debit > 0m && line.Credit > 0m)
             {
-                throw new UnbalancedJournalException("A single journal line cannot post both Debit and Credit.");
+                throw new UnbalancedJournalException("Tek bir yevmiye satırına aynı anda hem Borç hem Alacak yazılamaz.");
             }
 
             totalDebit += decimal.Round(line.Debit, 2, MidpointRounding.AwayFromZero);
@@ -42,7 +42,7 @@ public static class ErpInvariants
         if (totalDebit <= 0m || totalDebit != totalCredit)
         {
             throw new UnbalancedJournalException(
-                $"Unbalanced journal entry: TotalDebit={totalDebit:0.00}, TotalCredit={totalCredit:0.00}.");
+                $"Yevmiye fişi dengeli değil: Toplam Borç={totalDebit:0.00}, Toplam Alacak={totalCredit:0.00}.");
         }
     }
 
@@ -59,7 +59,8 @@ public static class ErpInvariants
         };
         if (!allowed)
         {
-            throw new InvalidStateTransitionException($"Invalid sales order transition: {current} -> {next}.");
+            throw new InvalidStateTransitionException(
+                $"Geçersiz satış siparişi durum geçişi: {TurkishLabels.SalesStatus(current)} -> {TurkishLabels.SalesStatus(next)}.");
         }
     }
 
@@ -69,11 +70,12 @@ public static class ErpInvariants
     {
         if (po.Status is PurchaseOrderStatus.Draft or PurchaseOrderStatus.Closed)
         {
-            throw new ThreeWayMatchException($"Purchase order {po.PoNo} is in invalid status '{po.Status}' for invoicing.");
+            throw new ThreeWayMatchException(
+                $"Satınalma emri ({po.PoNo}) '{TurkishLabels.PurchaseStatus(po.Status)}' durumunda olduğu için faturalanamaz.");
         }
         if (invoiceLines.Count == 0)
         {
-            throw new ThreeWayMatchException("Vendor invoice must have at least one line.");
+            throw new ThreeWayMatchException("Satıcı faturasında en az bir kalem bulunmalıdır.");
         }
 
         var poLineMap = po.Lines.ToDictionary(l => l.Sku, StringComparer.OrdinalIgnoreCase);
@@ -81,25 +83,25 @@ public static class ErpInvariants
         {
             if (invLine.Quantity <= 0)
             {
-                throw new ThreeWayMatchException($"Invoice quantity for '{invLine.Sku}' must be positive.");
+                throw new ThreeWayMatchException($"'{invLine.Sku}' için fatura miktarı 0'dan büyük olmalıdır.");
             }
             if (!poLineMap.TryGetValue(invLine.Sku, out var poLine))
             {
-                throw new ThreeWayMatchException($"SKU '{invLine.Sku}' does not exist on PO '{po.PoNo}'.");
+                throw new ThreeWayMatchException($"'{invLine.Sku}' stok kodu '{po.PoNo}' numaralı satınalma emrinde bulunamadı.");
             }
 
             int unbilledReceived = poLine.ReceivedQty - poLine.InvoicedQty;
             if (invLine.Quantity > unbilledReceived)
             {
                 throw new ThreeWayMatchException(
-                    $"3-Way Match failed for '{invLine.Sku}': invoice qty {invLine.Quantity} exceeds unbilled received qty {unbilledReceived}.");
+                    $"'{invLine.Sku}' için 3'lü eşleşme başarısız: fatura miktarı ({invLine.Quantity}), faturalanmamış mal kabul miktarını ({unbilledReceived}) aşıyor.");
             }
 
             decimal maxAllowedUnitCost = Math.Round(poLine.UnitCost * (1m + PriceToleranceRatio), 2, MidpointRounding.AwayFromZero);
             if (invLine.UnitCost < 0m || invLine.UnitCost > maxAllowedUnitCost)
             {
                 throw new ThreeWayMatchException(
-                    $"3-Way Match price mismatch for '{invLine.Sku}': invoice cost {invLine.UnitCost:0.00} exceeds PO cost {poLine.UnitCost:0.00} (+5% tolerance).");
+                    $"'{invLine.Sku}' için 3'lü eşleşme fiyat uyuşmazlığı: fatura birim maliyeti ({invLine.UnitCost:0.00}), sipariş fiyatını ({poLine.UnitCost:0.00} + %5 tolerans) aşıyor.");
             }
         }
     }
