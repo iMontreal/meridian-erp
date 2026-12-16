@@ -1,11 +1,15 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Xml.Linq;
 using MeridianERP.Api;
 using MeridianERP.Core.Abstractions;
 using MeridianERP.Core.Domain;
+using MeridianERP.Core.Licensing;
 using MeridianERP.Infrastructure;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
@@ -273,6 +277,173 @@ public sealed class ErpCoreAndConcurrencyTests : IDisposable
 
             string ublHtml = await http.GetStringAsync($"/api/sales-orders/{orderNo}/efatura.html");
             Assert.Contains("API Müşteri A.Ş.", WebUtility.HtmlDecode(ublHtml));
+        }
+        finally
+        {
+            await app.StopAsync();
+        }
+    }
+
+    [Fact]
+    public void LicenseGuard_EnforcesTpmEnvelope_Modules_HardwareMismatch_AndTamper()
+    {
+        string licPath = Path.Combine(_tempDir, "sealed.json");
+        var fixedHwid = new HwidSnapshot("HWID-ERP-TEST-001", "Windows", "DEV-BOX", "MG", "FW", "VS");
+        using var tpm = new EphemeralSoftwareKeyProvider("ErpTestKey");
+        using var otherTpm = new EphemeralSoftwareKeyProvider("OtherBoxKey");
+        using var authorityKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        string pubB64 = Convert.ToBase64String(authorityKey.ExportSubjectPublicKeyInfo());
+
+        using var guard = new ErpLicenseGuard(
+            licenseFilePath: licPath,
+            requireLicense: true,
+            pinnedAuthorityPublicKeySpkiBase64: pubB64,
+            customTpmProvider: tpm,
+            customHwid: fixedHwid);
+
+        Assert.False(guard.GetState().Allowed);
+        Assert.False(guard.AuthorizeModule("Inventory").Allowed);
+
+        var payload = new LicensePayload(
+            "LIC-ERP-1",
+            "MRD-ERP1-2222-3333-4444",
+            "Anadolu Lojistik A.Ş.",
+            "3230512384",
+            25,
+            2,
+            ["Inventory", "Sales"],
+            fixedHwid.Hwid,
+            tpm.GetIdentity().Thumbprint,
+            DateTime.UtcNow.AddMinutes(-5),
+            DateTime.UtcNow.AddDays(30),
+            DateTime.UtcNow.AddHours(6));
+
+        EncryptedLicenseEnvelope env = LicenseCryptoEngine.SealToTpm(
+            payload,
+            Convert.FromBase64String(tpm.GetIdentity().PublicKeySpkiBase64),
+            authorityKey);
+
+        var opts = new JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = null, Converters = { new JsonStringEnumConverter() } };
+        File.WriteAllText(licPath, JsonSerializer.Serialize(new StoredLicenseFile(env, pubB64, payload.LicenseKey), opts));
+
+        var okState = guard.GetState();
+        Assert.True(okState.Allowed);
+        Assert.True(guard.AuthorizeModule("Inventory").Allowed);
+        Assert.True(guard.AuthorizeModule("Sales").Allowed);
+        Assert.False(guard.AuthorizeModule("Accounting").Allowed);
+        Assert.True(guard.CheckWarehouseQuota(2).Allowed);
+        Assert.False(guard.CheckWarehouseQuota(3).Allowed);
+
+        using var wrongHwidGuard = new ErpLicenseGuard(
+            licenseFilePath: licPath,
+            requireLicense: true,
+            pinnedAuthorityPublicKeySpkiBase64: pubB64,
+            customTpmProvider: tpm,
+            customHwid: fixedHwid with { Hwid = "HWID-STOLEN-PC-999" });
+        Assert.False(wrongHwidGuard.GetState().Allowed);
+
+        using var wrongTpmGuard = new ErpLicenseGuard(
+            licenseFilePath: licPath,
+            requireLicense: true,
+            pinnedAuthorityPublicKeySpkiBase64: pubB64,
+            customTpmProvider: otherTpm,
+            customHwid: fixedHwid);
+        Assert.False(wrongTpmGuard.GetState().Allowed);
+
+        var tampered = env with { CiphertextBase64 = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)) };
+        File.WriteAllText(licPath, JsonSerializer.Serialize(new StoredLicenseFile(tampered, pubB64, payload.LicenseKey), opts));
+        using var tamperGuard = new ErpLicenseGuard(
+            licenseFilePath: licPath,
+            requireLicense: false,
+            pinnedAuthorityPublicKeySpkiBase64: pubB64,
+            customTpmProvider: tpm,
+            customHwid: fixedHwid);
+        Assert.False(tamperGuard.GetState().Allowed);
+    }
+
+    [Fact]
+    public async Task HttpApi_WithRequiredTpmLicense_BlocksUnlicensedAndEnforcesModulesAndQuota()
+    {
+        string licPath = Path.Combine(_tempDir, "api-sealed.json");
+        var fixedHwid = new HwidSnapshot("HWID-API-TEST-002", "Windows", "API-SRV", "MG", "FW", "VS");
+        using var tpm = new EphemeralSoftwareKeyProvider("ApiTestTpm");
+        using var authorityKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        string pubB64 = Convert.ToBase64String(authorityKey.ExportSubjectPublicKeyInfo());
+
+        var app = MeridianApiHost.BuildApp(
+            [],
+            dbPath: _dbPath,
+            listenUrl: "http://127.0.0.1:0",
+            requireLicense: true,
+            licenseFilePath: licPath,
+            pinnedAuthorityPublicKeySpkiBase64: pubB64,
+            customTpmProvider: tpm,
+            customHwid: fixedHwid);
+
+        await app.StartAsync();
+        try
+        {
+            var baseUrl = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
+            using var http = new HttpClient { BaseAddress = new Uri(baseUrl) };
+
+            var stBefore = await http.GetFromJsonAsync<JsonElement>("/api/license/status");
+            Assert.False(stBefore.GetProperty("allowed").GetBoolean());
+            Assert.True(stBefore.GetProperty("enforced").GetBoolean());
+
+            var login = await http.PostAsJsonAsync("/api/auth/login", new { username = "admin", password = "MeridianAdmin!2026" });
+            login.EnsureSuccessStatusCode();
+            string token = JsonDocument.Parse(await login.Content.ReadAsStringAsync()).RootElement.GetProperty("token").GetString()!;
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+            Assert.Equal(HttpStatusCode.Forbidden, (await http.GetAsync("/api/stocks")).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await http.GetAsync("/api/sales-orders")).StatusCode);
+
+            // Önce mevcut depo sayısını öğrenmek için geçici geniş lisansla kontrol edip dar modül + kota lisansı mühürle
+            var erp = app.Services.GetRequiredService<IErpService>();
+            int existingWarehouseCount = erp.GetWarehouses().Count;
+
+            var payload = new LicensePayload(
+                "LIC-API-1",
+                "MRD-API1-AAAA-BBBB-CCCC",
+                "Ege Dağıtım A.Ş.",
+                "4810923411",
+                10,
+                existingWarehouseCount,
+                ["Inventory", "Sales"],
+                fixedHwid.Hwid,
+                tpm.GetIdentity().Thumbprint,
+                DateTime.UtcNow.AddMinutes(-1),
+                DateTime.UtcNow.AddDays(30),
+                DateTime.UtcNow.AddHours(6));
+
+            EncryptedLicenseEnvelope env = LicenseCryptoEngine.SealToTpm(
+                payload,
+                Convert.FromBase64String(tpm.GetIdentity().PublicKeySpkiBase64),
+                authorityKey);
+
+            var opts = new JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = null, Converters = { new JsonStringEnumConverter() } };
+            File.WriteAllText(licPath, JsonSerializer.Serialize(new StoredLicenseFile(env, pubB64, payload.LicenseKey), opts));
+
+            Assert.Equal(HttpStatusCode.OK, (await http.GetAsync("/api/stocks")).StatusCode);
+            var salesOrders = await http.GetFromJsonAsync<List<SalesOrder>>("/api/sales-orders");
+            Assert.NotNull(salesOrders);
+
+            // Lisans Accounting ve EInvoice içermediği için engellenmeli
+            Assert.Equal(HttpStatusCode.Forbidden, (await http.GetAsync("/api/ledger/accounts")).StatusCode);
+
+            var createSo = await http.PostAsJsonAsync("/api/sales-orders", new
+            {
+                customerName = "Test Ltd",
+                warehouseCode = "IST-MRK",
+                lines = new[] { new { sku = "MR-1042", quantity = 1 } }
+            });
+            createSo.EnsureSuccessStatusCode();
+            string soNo = JsonDocument.Parse(await createSo.Content.ReadAsStringAsync()).RootElement.GetProperty("orderNo").GetString()!;
+            Assert.Equal(HttpStatusCode.Forbidden, (await http.GetAsync($"/api/sales-orders/{soNo}/efatura.xml")).StatusCode);
+
+            // Kota üstü yeni depo engellenmeli
+            var whOverQuota = await http.PostAsJsonAsync("/api/warehouses", new Warehouse("IZM-01", "İzmir Depo", "İzmir"));
+            Assert.Equal(HttpStatusCode.Forbidden, whOverQuota.StatusCode);
         }
         finally
         {

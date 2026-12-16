@@ -3,6 +3,7 @@ using System.Text;
 using MeridianERP.Core.Abstractions;
 using MeridianERP.Core.Domain;
 using MeridianERP.Core.Export;
+using MeridianERP.Core.Licensing;
 using MeridianERP.Infrastructure;
 
 namespace MeridianERP.Desktop;
@@ -26,15 +27,21 @@ internal static class Program
             : new SqliteErpService(SqliteErpService.DefaultDatabasePath);
         erp.EnsureSeeded();
 
+        using var licenseGuard = new ErpLicenseGuard(
+            licenseFilePath: Environment.GetEnvironmentVariable("MERIDIAN_AUTH_LICENSE") ?? ErpLicenseGuard.DefaultLicenseFile,
+            authServerUrl: Environment.GetEnvironmentVariable("MERIDIAN_AUTH_URL"),
+            requireLicense: string.Equals(Environment.GetEnvironmentVariable("MERIDIAN_AUTH_REQUIRED"), "1", StringComparison.Ordinal),
+            allowSoftwareTpmFallback: true);
+
         int ssIdx = Array.FindIndex(args, a => string.Equals(a, "--screenshot", StringComparison.OrdinalIgnoreCase));
         if (ssIdx >= 0 && ssIdx + 1 < args.Length)
         {
-            using var ssForm = new MainForm(erp);
+            using var ssForm = new MainForm(erp, licenseGuard);
             ssForm.CaptureScreenshots(args[ssIdx + 1]);
             return;
         }
 
-        Application.Run(new MainForm(erp));
+        Application.Run(new MainForm(erp, licenseGuard));
     }
 }
 
@@ -47,13 +54,16 @@ internal sealed class MainForm : Form
     private static readonly Color Canvas = Color.FromArgb(247, 249, 252);
 
     private readonly IErpService _erp;
+    private readonly ErpLicenseGuard _license;
     private Panel _content = null!;
+    private Label _licenseHeaderLabel = null!;
     private string _page = "Overview";
 
-    public MainForm(IErpService erp)
+    public MainForm(IErpService erp, ErpLicenseGuard license)
     {
         _erp = erp;
-        Text = "Meridian ERP";
+        _license = license;
+        Text = "Meridian ERP - TPM 2.0 Lisans Korumalı";
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(1060, 700);
         Size = new Size(1320, 840);
@@ -62,7 +72,8 @@ internal sealed class MainForm : Form
         DoubleBuffered = true;
 
         BuildShell();
-        ShowPage("Overview");
+        var initialState = _license.GetState();
+        ShowPage(initialState.Enforced && !initialState.Allowed ? "Licensing" : "Overview");
     }
 
     internal void CaptureScreenshots(string outputDir)
@@ -71,7 +82,7 @@ internal sealed class MainForm : Form
         Opacity = 0;
         ShowInTaskbar = false;
         Show();
-        foreach (var (page, fileName) in new[] { ("Overview", "overview.png"), ("Purchasing", "purchasing.png"), ("Accounting", "accounting.png") })
+        foreach (var (page, fileName) in new[] { ("Overview", "overview.png"), ("Purchasing", "purchasing.png"), ("Accounting", "accounting.png"), ("Licensing", "licensing.png") })
         {
             ShowPage(page);
             Application.DoEvents();
@@ -115,7 +126,7 @@ internal sealed class MainForm : Form
         var nav = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 310,
+            Height = 355,
             FlowDirection = FlowDirection.TopDown,
             WrapContents = false,
             Padding = new Padding(0, 18, 0, 0)
@@ -129,7 +140,8 @@ internal sealed class MainForm : Form
             ("SalesOrders", "Satış Siparişleri", "⇄"),
             ("Purchasing", "Satın Alma (P2P)", "⬇"),
             ("Movements", "Stok Hareketleri", "↕"),
-            ("Accounting", "Muhasebe & Mizan", "∑")
+            ("Accounting", "Muhasebe & Mizan", "∑"),
+            ("Licensing", "Lisans & TPM 2.0", "⚿")
         };
 
         foreach (var (key, title, icon) in menu)
@@ -141,12 +153,13 @@ internal sealed class MainForm : Form
 
         var bottom = new Label
         {
-            Text = "DEPOLAMA\n\n  SQLite WAL / Çift Kayıt\n  Yerel Veritabanı",
+            Text = "DEPOLAMA & GÜVENLİK\n\n  SQLite WAL / Çift Kayıt\n  AES-256-GCM + TPM 2.0",
             Dock = DockStyle.Bottom,
             Height = 84,
             ForeColor = Muted,
             Font = new Font("Segoe UI", 8.5f),
-            TextAlign = ContentAlignment.MiddleLeft
+            TextAlign = ContentAlignment.MiddleLeft,
+            UseMnemonic = false
         };
         sidebar.Controls.Add(bottom);
 
@@ -167,6 +180,19 @@ internal sealed class MainForm : Form
             Font = new Font("Segoe UI", 10.5f, FontStyle.Bold),
             Location = new Point(28, 24)
         });
+        _licenseHeaderLabel = new Label
+        {
+            AutoSize = false,
+            Width = 540,
+            Height = 28,
+            TextAlign = ContentAlignment.MiddleRight,
+            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+            Location = new Point(top.Width - 570, 22)
+        };
+        top.Resize += (_, _) => _licenseHeaderLabel.Left = top.Width - _licenseHeaderLabel.Width - 28;
+        top.Controls.Add(_licenseHeaderLabel);
+        RefreshLicenseHeader();
 
         _content = new Panel
         {
@@ -196,6 +222,8 @@ internal sealed class MainForm : Form
         };
         _content.Controls.Add(wrap);
 
+        RefreshLicenseHeader();
+
         var (title, subtitle) = name switch
         {
             "Overview" => ("Genel Bakış", "Depo değerlemesi, aktif siparişler ve muhasebe özeti."),
@@ -203,6 +231,7 @@ internal sealed class MainForm : Form
             "SalesOrders" => ("Satış Siparişleri", "Taslak -> Onay (Rezerve) -> Sevkiyat (SMMM) -> Fatura akışı."),
             "Purchasing" => ("Satın Alma (P2P)", "Sipariş -> Onay -> Mal Kabul -> 3-Yönlü Fatura Eşleştirme."),
             "Movements" => ("Stok Hareketleri", "Değiştirilemez depo giriş, çıkış, rezervasyon ve transfer defteri."),
+            "Licensing" => ("Lisans & TPM 2.0 Güvenlik Kilidi", "AES-256-GCM mühürlü lisans doğrulama, HWID kimliği ve canlı kill-switch kontrolü."),
             _ => ("Muhasebe & Mizan", "Tek Düzen Hesap Planı yevmiye kayıtları, ters kayıt ve anlık mizan.")
         };
 
@@ -213,6 +242,28 @@ internal sealed class MainForm : Form
         head.Controls.Add(sub);
         wrap.Controls.Add(head);
 
+        if (!string.Equals(name, "Licensing", StringComparison.Ordinal))
+        {
+            string? reqMod = name switch
+            {
+                "Inventory" or "Movements" => "Inventory",
+                "SalesOrders" => "Sales",
+                "Purchasing" => "Purchasing",
+                "Accounting" => "Accounting",
+                _ => null
+            };
+            var licSt = _license.GetState();
+            (bool allowed, string blockMsg) = reqMod is not null
+                ? _license.AuthorizeModule(reqMod)
+                : (!licSt.Enforced || licSt.Allowed ? (true, "OK") : (false, licSt.Message));
+            if (!allowed)
+            {
+                BuildLicenseLockedBanner(wrap, blockMsg);
+                _content.ResumeLayout();
+                return;
+            }
+        }
+
         switch (name)
         {
             case "Overview": BuildOverview(wrap); break;
@@ -220,6 +271,7 @@ internal sealed class MainForm : Form
             case "SalesOrders": BuildSalesOrders(wrap); break;
             case "Purchasing": BuildPurchasing(wrap); break;
             case "Movements": BuildMovements(wrap); break;
+            case "Licensing": BuildLicensing(wrap); break;
             default: BuildAccounting(wrap); break;
         }
 
@@ -712,7 +764,8 @@ internal sealed class MainForm : Form
         TextAlign = ContentAlignment.MiddleLeft,
         Font = new Font("Segoe UI", 9.8f),
         Cursor = Cursors.Hand,
-        Padding = new Padding(10, 0, 0, 0)
+        Padding = new Padding(10, 0, 0, 0),
+        UseMnemonic = false
     };
 
     private static Label LabelText(string text, float size = 10, bool bold = false, Color? color = null) => new()
@@ -720,7 +773,8 @@ internal sealed class MainForm : Form
         Text = text,
         AutoSize = true,
         Font = new Font("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular),
-        ForeColor = color ?? Ink
+        ForeColor = color ?? Ink,
+        UseMnemonic = false
     };
 
     private static DataGridView MakeGrid(Control parent, string[] headers, int[] widths)
@@ -776,6 +830,163 @@ internal sealed class MainForm : Form
         };
         b.FlatAppearance.BorderSize = 0;
         return b;
+    }
+
+    private void RefreshLicenseHeader()
+    {
+        if (_licenseHeaderLabel is null) return;
+        var st = _license.GetState();
+        if (!st.Allowed)
+        {
+            _licenseHeaderLabel.ForeColor = Color.FromArgb(220, 38, 38);
+            _licenseHeaderLabel.Text = $"⚿ {st.StatusText} | HWID: {st.DeviceHwid.Hwid}";
+        }
+        else if (st.HasLicenseFile)
+        {
+            _licenseHeaderLabel.ForeColor = Color.FromArgb(22, 163, 74);
+            _licenseHeaderLabel.Text = $"✓ TPM 2.0 Lisans: {st.CustomerName} ({st.DeviceTpm.BackingMode})";
+        }
+        else
+        {
+            _licenseHeaderLabel.ForeColor = Color.FromArgb(180, 100, 10);
+            _licenseHeaderLabel.Text = $"⚿ Deneme Modu | {st.DeviceTpm.BackingMode} | {st.DeviceHwid.Hwid}";
+        }
+    }
+
+    private void BuildLicenseLockedBanner(FlowLayoutPanel wrap, string reason)
+    {
+        var card = Card(976, 190);
+        card.Controls.Add(LabelText("Bu modül donanım lisansı tarafından engellendi", 13, true, Color.FromArgb(220, 38, 38)));
+        var lbl = new Label
+        {
+            Text = reason,
+            Location = new Point(16, 48),
+            Size = new Size(920, 56),
+            ForeColor = Ink,
+            Font = new Font("Segoe UI", 10f)
+        };
+        card.Controls.Add(lbl);
+        var go = PrimaryButton("Lisans & TPM 2.0 Ekranını Aç");
+        go.Width = 230;
+        go.Location = new Point(16, 118);
+        go.Click += (_, _) => ShowPage("Licensing");
+        card.Controls.Add(go);
+        wrap.Controls.Add(card);
+    }
+
+    private void BuildLicensing(FlowLayoutPanel wrap)
+    {
+        var st = _license.GetState();
+
+        var infoCard = Card(976, 300);
+        infoCard.Controls.Add(LabelText("Donanım Kimliği ve Mühürlü AES-256-GCM Zarf Özeti", 11.5f, true));
+
+        var details = new Label
+        {
+            Location = new Point(16, 48),
+            Size = new Size(940, 232),
+            Font = new Font("Consolas", 9.5f),
+            ForeColor = Ink,
+            UseMnemonic = false,
+            Text = string.Join(Environment.NewLine, new[]
+            {
+                $"Durum               : {st.StatusText} ({st.Message})",
+                $"Makine / Platform   : {st.DeviceHwid.MachineName} ({st.DeviceHwid.Platform})",
+                $"HWID                : {st.DeviceHwid.Hwid}",
+                $"  MachineGuid/SMBIOS: {st.DeviceHwid.MachineGuidHash} / {st.DeviceHwid.FirmwareUuidHash}",
+                $"TPM 2.0 Sağlayıcı   : {st.DeviceTpm.BackingMode} (Donanım={st.DeviceTpm.IsHardwareTpm})",
+                $"TPM Parmak İzi      : {st.DeviceTpm.Thumbprint}",
+                $"Lisans Anahtarı     : {st.LicenseKey ?? "-"}",
+                $"Müşteri / VKN       : {(st.CustomerName is null ? "-" : $"{st.CustomerName} (VKN: {st.TaxIdVkn})")}",
+                $"Kota & Modüller     : {(st.MaxUsers is null ? "-" : $"{st.MaxUsers} kullanıcı / {st.MaxWarehouses} depo | {string.Join(", ", st.AllowedModules)}")}",
+                $"Bitiş / Son Kontrol : {(st.ExpiresAtUtc is null ? "-" : $"{st.ExpiresAtUtc:yyyy-MM-dd HH:mm} UTC (Son heartbeat: {st.LastVerifiedUtc:yyyy-MM-dd HH:mm} UTC)")}"
+            })
+        };
+        infoCard.Controls.Add(details);
+        wrap.Controls.Add(infoCard);
+
+        var actCard = Card(976, 200);
+        actCard.Controls.Add(LabelText("Meridian Auth Üzerinden TPM 2.0 Aktivasyonu ve Canlı Heartbeat", 11.5f, true));
+
+        var lblUrl = LabelText("Meridian Auth URL", 8.5f, true, Muted);
+        lblUrl.Location = new Point(16, 48);
+        actCard.Controls.Add(lblUrl);
+        var txtUrl = new TextBox { Text = _license.AuthServerUrl, Location = new Point(16, 68), Width = 280 };
+        actCard.Controls.Add(txtUrl);
+
+        var lblKey = LabelText("Lisans Anahtarı (MRD-...)", 8.5f, true, Muted);
+        lblKey.Location = new Point(314, 48);
+        actCard.Controls.Add(lblKey);
+        var txtKey = new TextBox { Text = st.LicenseKey ?? "", Location = new Point(314, 68), Width = 280 };
+        actCard.Controls.Add(txtKey);
+
+        var btnActivate = PrimaryButton("TPM 2.0 ile Aktive Et");
+        btnActivate.Width = 175;
+        btnActivate.Location = new Point(612, 62);
+        actCard.Controls.Add(btnActivate);
+
+        var btnHeartbeat = SmallButton("Canlı Heartbeat");
+        btnHeartbeat.Width = 140;
+        btnHeartbeat.Height = 36;
+        btnHeartbeat.Location = new Point(798, 62);
+        actCard.Controls.Add(btnHeartbeat);
+
+        var msgLabel = new Label
+        {
+            Location = new Point(16, 118),
+            Size = new Size(940, 62),
+            ForeColor = Muted,
+            Font = new Font("Segoe UI", 9.5f),
+            Text = $"Lisans dosyası yolu: {_license.LicenseFilePath ?? ErpLicenseGuard.DefaultLicenseFile}"
+        };
+        actCard.Controls.Add(msgLabel);
+
+        btnActivate.Click += async (_, _) =>
+        {
+            btnActivate.Enabled = false;
+            msgLabel.ForeColor = Muted;
+            msgLabel.Text = "TPM 2.0 challenge imzalanıyor ve AES-256-GCM zarfı açılıyor...";
+            try
+            {
+                await _license.ActivateAsync(txtUrl.Text, txtKey.Text);
+                ShowPage("Licensing");
+            }
+            catch (Exception ex)
+            {
+                msgLabel.ForeColor = Color.FromArgb(220, 38, 38);
+                msgLabel.Text = ex.Message;
+            }
+            finally
+            {
+                btnActivate.Enabled = true;
+            }
+        };
+
+        btnHeartbeat.Click += async (_, _) =>
+        {
+            btnHeartbeat.Enabled = false;
+            try
+            {
+                var verified = await _license.VerifyHeartbeatAsync(txtUrl.Text);
+                RefreshLicenseHeader();
+                ShowPage("Licensing");
+                if (!verified.Allowed)
+                {
+                    MessageBox.Show(this, verified.Message, "Kill-Switch Engeli", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+            catch (Exception ex)
+            {
+                msgLabel.ForeColor = Color.FromArgb(220, 38, 38);
+                msgLabel.Text = ex.Message;
+            }
+            finally
+            {
+                btnHeartbeat.Enabled = true;
+            }
+        };
+
+        wrap.Controls.Add(actCard);
     }
 
     private static Button SmallButton(string text) => new()

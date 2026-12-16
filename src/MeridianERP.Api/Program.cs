@@ -5,6 +5,7 @@ using System.Text;
 using MeridianERP.Core.Abstractions;
 using MeridianERP.Core.Domain;
 using MeridianERP.Core.Export;
+using MeridianERP.Core.Licensing;
 using MeridianERP.Infrastructure;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Tokens;
@@ -25,7 +26,13 @@ public static class MeridianApiHost
         string[] args,
         string? dbPath = null,
         string? listenUrl = null,
-        string? sqlServerConnectionString = null)
+        string? sqlServerConnectionString = null,
+        bool? requireLicense = null,
+        string? licenseFilePath = null,
+        string? authServerUrl = null,
+        string? pinnedAuthorityPublicKeySpkiBase64 = null,
+        ITpmKeyProvider? customTpmProvider = null,
+        HwidSnapshot? customHwid = null)
     {
         var options = new WebApplicationOptions
         {
@@ -51,6 +58,21 @@ public static class MeridianApiHost
         builder.Services.AddSingleton<IErpService>(service);
         builder.Services.AddSingleton(service);
 
+        bool enforced = requireLicense ?? string.Equals(Environment.GetEnvironmentVariable("MERIDIAN_AUTH_REQUIRED"), "1", StringComparison.Ordinal);
+        string? resolvedLicFile = licenseFilePath ?? Environment.GetEnvironmentVariable("MERIDIAN_AUTH_LICENSE");
+        string resolvedAuthUrl = authServerUrl ?? Environment.GetEnvironmentVariable("MERIDIAN_AUTH_URL") ?? "http://127.0.0.1:5144";
+        string? resolvedPinPub = pinnedAuthorityPublicKeySpkiBase64 ?? Environment.GetEnvironmentVariable("MERIDIAN_AUTH_PUBKEY");
+
+        var licenseGuard = new ErpLicenseGuard(
+            licenseFilePath: resolvedLicFile,
+            authServerUrl: resolvedAuthUrl,
+            requireLicense: enforced,
+            pinnedAuthorityPublicKeySpkiBase64: resolvedPinPub,
+            customTpmProvider: customTpmProvider,
+            customHwid: customHwid,
+            allowSoftwareTpmFallback: true);
+        builder.Services.AddSingleton(licenseGuard);
+
         string? configuredKey = builder.Configuration["Jwt:SigningKey"] ?? Environment.GetEnvironmentVariable("MERIDIAN_JWT_KEY");
         byte[] keyBytes = string.IsNullOrWhiteSpace(configuredKey)
             ? RandomNumberGenerator.GetBytes(32)
@@ -75,12 +97,14 @@ public static class MeridianApiHost
 
         builder.Services.AddAuthorizationBuilder()
             .AddPolicy("AnyUser", p => p.RequireAuthenticatedUser())
+            .AddPolicy("AdminOnly", p => p.RequireRole("Admin"))
             .AddPolicy("WarehouseWrite", p => p.RequireRole("Admin", "Warehouse"))
             .AddPolicy("SalesWrite", p => p.RequireRole("Admin", "Sales"))
             .AddPolicy("ShipWrite", p => p.RequireRole("Admin", "Sales", "Warehouse"))
             .AddPolicy("AccountingWrite", p => p.RequireRole("Admin", "Accountant"));
 
         var app = builder.Build();
+        app.Lifetime.ApplicationStopping.Register(() => licenseGuard.Dispose());
 
         app.UseDefaultFiles();
         app.UseStaticFiles();
@@ -111,10 +135,72 @@ public static class MeridianApiHost
         app.UseAuthentication();
         app.UseAuthorization();
 
+        app.Use(async (ctx, next) =>
+        {
+            string path = ctx.Request.Path.Value ?? string.Empty;
+            if (!path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) ||
+                path.StartsWith("/api/auth/", StringComparison.OrdinalIgnoreCase) ||
+                path.StartsWith("/api/license/", StringComparison.OrdinalIgnoreCase))
+            {
+                await next();
+                return;
+            }
+
+            string? requiredModule = ResolveRequiredModule(path);
+            if (requiredModule is not null)
+            {
+                var (allowed, msg) = licenseGuard.AuthorizeModule(requiredModule);
+                if (!allowed)
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    await ctx.Response.WriteAsJsonAsync(new { error = msg, code = "LICENSE_REQUIRED", requiredModule });
+                    return;
+                }
+            }
+            else
+            {
+                var st = licenseGuard.GetState();
+                if (st.Enforced && !st.Allowed)
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    await ctx.Response.WriteAsJsonAsync(new { error = st.Message, code = "LICENSE_REQUIRED" });
+                    return;
+                }
+            }
+
+            await next();
+        });
+
         string? Idem(HttpContext ctx) =>
             ctx.Request.Headers.TryGetValue("Idempotency-Key", out var v) ? v.ToString() : null;
 
         app.MapGet("/health", () => Results.Ok(new { status = "ok", provider = service.ProviderName }));
+
+        app.MapGet("/api/license/status", (ErpLicenseGuard guard) => Results.Ok(guard.GetState())).AllowAnonymous();
+        app.MapPost("/api/license/activate", async (ErpLicenseGuard guard, ActivateLicenseInput req, CancellationToken ct) =>
+        {
+            try
+            {
+                return Results.Ok(await guard.ActivateAsync(req.AuthServerUrl, req.LicenseKey, ct));
+            }
+            catch (Exception ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+        }).RequireAuthorization("AdminOnly");
+
+        app.MapPost("/api/license/heartbeat", async (ErpLicenseGuard guard, HeartbeatInput? req, CancellationToken ct) =>
+        {
+            try
+            {
+                var state = await guard.VerifyHeartbeatAsync(req?.AuthServerUrl, ct);
+                return state.Allowed ? Results.Ok(state) : Results.Json(state, statusCode: StatusCodes.Status403Forbidden);
+            }
+            catch (Exception ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+        }).RequireAuthorization("AdminOnly");
 
         app.MapPost("/api/auth/login", (LoginRequest req) =>
         {
@@ -159,7 +245,20 @@ public static class MeridianApiHost
         app.MapGet("/api/dashboard", (IErpService erp) => Results.Ok(erp.GetDashboardSummary())).RequireAuthorization("AnyUser");
 
         app.MapGet("/api/warehouses", (IErpService erp) => Results.Ok(erp.GetWarehouses())).RequireAuthorization("AnyUser");
-        app.MapPost("/api/warehouses", (IErpService erp, Warehouse req) => Results.Ok(erp.UpsertWarehouse(req))).RequireAuthorization("WarehouseWrite");
+        app.MapPost("/api/warehouses", (IErpService erp, ErpLicenseGuard guard, Warehouse req) =>
+        {
+            var existing = erp.GetWarehouses();
+            bool isNew = !existing.Any(w => string.Equals(w.Code, req.Code, StringComparison.OrdinalIgnoreCase));
+            if (isNew)
+            {
+                var (okQuota, quotaMsg) = guard.CheckWarehouseQuota(existing.Count + 1);
+                if (!okQuota)
+                {
+                    return Results.Json(new { error = quotaMsg, code = "LICENSE_QUOTA" }, statusCode: StatusCodes.Status403Forbidden);
+                }
+            }
+            return Results.Ok(erp.UpsertWarehouse(req));
+        }).RequireAuthorization("WarehouseWrite");
 
         app.MapGet("/api/products", (IErpService erp) => Results.Ok(erp.GetProducts())).RequireAuthorization("AnyUser");
         app.MapPost("/api/products", (IErpService erp, Product req) => Results.Ok(erp.UpsertProduct(req))).RequireAuthorization("WarehouseWrite");
@@ -231,7 +330,32 @@ public static class MeridianApiHost
         return app;
     }
 
+    private static string? ResolveRequiredModule(string path)
+    {
+        if (path.StartsWith("/api/stocks", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("/api/warehouses", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("/api/products", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Inventory";
+        }
+        if (path.StartsWith("/api/sales-orders", StringComparison.OrdinalIgnoreCase))
+        {
+            return path.Contains("/efatura", StringComparison.OrdinalIgnoreCase) ? "EInvoice" : "Sales";
+        }
+        if (path.StartsWith("/api/purchase-orders", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Purchasing";
+        }
+        if (path.StartsWith("/api/ledger", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Accounting";
+        }
+        return null;
+    }
+
     public sealed record LoginRequest(string Username, string Password);
+    public sealed record ActivateLicenseInput(string LicenseKey, string? AuthServerUrl);
+    public sealed record HeartbeatInput(string? AuthServerUrl);
     public sealed record AdjustStockRequest(string WarehouseCode, string Sku, int Delta, string ReferenceNo, string? Note);
     public sealed record TransferStockRequest(string FromWarehouse, string ToWarehouse, string Sku, int Quantity, string ReferenceNo);
     public sealed record SalesOrderLineInput(string Sku, int Quantity);
@@ -248,7 +372,8 @@ public partial class Program
 {
     public static void Main(string[] args)
     {
-        var app = MeridianApiHost.BuildApp(args);
+        string defaultLic = Environment.GetEnvironmentVariable("MERIDIAN_AUTH_LICENSE") ?? ErpLicenseGuard.DefaultLicenseFile;
+        var app = MeridianApiHost.BuildApp(args, licenseFilePath: defaultLic);
         app.Run();
     }
 }
