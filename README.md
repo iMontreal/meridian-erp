@@ -31,7 +31,7 @@ HTTP API'yi başlatmak için:
 dotnet run --project src/MeridianERP.Api/MeridianERP.Api.csproj
 ```
 
-Masaüstü istemciyi (Windows) çalıştırmak için:
+Masaüstü istemciyi (Windows) çalıştırmak için `Start-Desktop.bat` dosyasına çift tıklayabilir veya şu komutu kullanabilirsiniz:
 
 ```powershell
 dotnet run --project src/MeridianERP.Desktop/MeridianERP.Desktop.csproj
